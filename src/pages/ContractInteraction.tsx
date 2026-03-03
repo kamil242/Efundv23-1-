@@ -16,6 +16,8 @@ import QueryBeneficiaryCard from "@/components/contract-interaction/QueryBenefic
 import GlobalStatsCard from "@/components/contract-interaction/GlobalStatsCard";
 import RecentDisbursementsTable from "@/components/contract-interaction/RecentDisbursementsTable";
 import BulkDisburseCard from "@/components/contract-interaction/BulkDisburseCard";
+import BulkTokenDistributeCard from "@/components/contract-interaction/BulkTokenDistributeCard";
+import TokenToolsCard from "@/components/contract-interaction/TokenToolsCard";
 
 const ContractInteraction = () => {
   const {
@@ -46,6 +48,10 @@ const ContractInteraction = () => {
     bulkApprove,
     bulkEligibility,
     bulkApproveDisburse,
+    bulkTokenDistribute,
+    estimateTokenBulkGas,
+    getTokenBalance,
+    getTokenAllowance,
   } = useDataApi();
   const { address, chainId, connect, disconnect, ensureChain } = useWallet();
 
@@ -138,6 +144,17 @@ const ContractInteraction = () => {
           queryBeneficiaryDetails={handleQueryBeneficiary}
           queriedBeneficiary={queriedBeneficiary}
           isQuerying={isQuerying}
+        />
+
+        <BulkTokenDistributeCard
+          isConnected={isAuthenticated}
+          bulkTokenDistribute={bulkTokenDistribute}
+          estimateTokenBulkGas={estimateTokenBulkGas}
+        />
+        <TokenToolsCard
+          isConnected={isAuthenticated}
+          getTokenBalance={getTokenBalance}
+          getTokenAllowance={getTokenAllowance}
         />
       </div>
 

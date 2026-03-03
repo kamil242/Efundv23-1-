@@ -218,7 +218,7 @@ contract FundDistribution is Ownable, ReentrancyGuard, Pausable {
 
     function bulkSetApproved(address[] calldata addrs, bool status) external onlyOwner {
         uint256 len = addrs.length;
-        if (len == 0 || len > 50) revert TooManyBeneficiaries(len);
+        if (len == 0 || len > 250) revert TooManyBeneficiaries(len);
         for (uint256 i = 0; i < len; i++) {
             address a = addrs[i];
             if (a == address(0)) continue;
@@ -246,7 +246,7 @@ contract FundDistribution is Ownable, ReentrancyGuard, Pausable {
         returns (uint256 successCount, uint256 failCount)
     {
         if (recipients.length == 0 || recipients.length != amounts.length) revert ArrayLengthMismatch();
-        if (recipients.length > 50) revert TooManyBeneficiaries(recipients.length);
+        if (recipients.length > 250) revert TooManyBeneficiaries(recipients.length);
         uint256 len = recipients.length;
         for (uint256 i = 0; i < len; i++) {
             address to = recipients[i];

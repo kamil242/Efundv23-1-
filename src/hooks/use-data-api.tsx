@@ -217,33 +217,65 @@ export function useDataApi() {
     const base = String(import.meta.env.VITE_API_BASE_URL || "http://localhost:5000/api").replace(/\/+$/,'');
     const wsUrl = base.replace(/^http/i,'ws').replace(/\/api$/,'/api/ws');
     let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(wsUrl);
-      ws.addEventListener("message", (ev: MessageEvent) => {
-        try {
-          const { type, payload } = JSON.parse(ev.data);
-          if (type === "tx.status") {
-            const status = payload?.status === 1 ? "Confirmed" : "Failed";
-            toast.message("Transaction update", { description: status });
-            fetchDisbursements();
-            fetchStats();
-          } else if (type === "funds.disbursed") {
-            toast.success("Funds disbursed");
-            fetchDisbursements();
-            fetchStats();
-          } else if (type === "funds.failed") {
-            toast.error("A transfer failed in bulk");
-          } else if (type === "block") {
-          } else if (type === "application.status") {
-            if (isAdmin) {
-              fetchAllApplications();
-            } else {
-              fetchApplications();
+    let reconnectTimer: number | null = null;
+    let attempts = 0;
+    const maxAttempts = 6;
+    const connect = () => {
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.addEventListener("open", () => {
+          attempts = 0;
+        });
+        ws.addEventListener("message", (ev: MessageEvent) => {
+          try {
+            const { type, payload } = JSON.parse(ev.data);
+            if (type === "tx.status") {
+              const status = payload?.status === 1 ? "Confirmed" : "Failed";
+              toast.message("Transaction update", { description: status });
+              fetchDisbursements();
+              fetchStats();
+            } else if (type === "funds.disbursed") {
+              toast.success("Funds disbursed");
+              fetchDisbursements();
+              fetchStats();
+            } else if (type === "funds.failed") {
+              toast.error("A transfer failed in bulk");
+            } else if (type === "token.disbursed") {
+              toast.success("Token disbursed");
+            } else if (type === "token.failed") {
+              toast.error("A token transfer failed in bulk");
+            } else if (type === "block") {
+            } else if (type === "application.status") {
+              if (isAdmin) {
+                fetchAllApplications();
+              } else {
+                fetchApplications();
+              }
             }
-          }
-        } catch {}
-      });
-    } catch {}
+          } catch {}
+        });
+        const scheduleReconnect = () => {
+          if (attempts >= maxAttempts) return;
+          const delay = Math.min(30000, 1000 * Math.pow(2, attempts));
+          attempts += 1;
+          reconnectTimer = window.setTimeout(connect, delay);
+        };
+        ws.addEventListener("error", () => {
+          scheduleReconnect();
+        });
+        ws.addEventListener("close", () => {
+          scheduleReconnect();
+        });
+      } catch {
+        // Initial connection failure
+        if (attempts < maxAttempts) {
+          const delay = Math.min(30000, 1000 * Math.pow(2, attempts));
+          attempts += 1;
+          reconnectTimer = window.setTimeout(connect, delay);
+        }
+      }
+    };
+    connect();
     const eventsUrl = base.replace(/\/api$/,'/api/events');
     const es = new EventSource(eventsUrl);
     es.addEventListener("scheme.created", (ev: MessageEvent) => {
@@ -281,7 +313,11 @@ export function useDataApi() {
         toast.message("Transaction update", { description: status });
       } catch (e) { void e; }
     });
-    return () => { es.close(); try { ws?.close(); } catch {} };
+    return () => {
+      es.close();
+      try { ws?.close(); } catch {}
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+    };
   }, [session, isAdmin, fetchSchemes, fetchApplications, fetchAllApplications, fetchStats, fetchDisbursements]);
 
   const postWithRetry = async (url: string, payload: unknown) => {
@@ -715,6 +751,46 @@ export function useDataApi() {
     }
   };
 
+  const bulkTokenDistribute = async (tokenAddress: string, recipients: string[], amounts: string[]) => {
+    try {
+      const res = await postWithRetry('/token/bulk-distribute', { tokenAddress, recipients, amounts });
+      toast.success("Token distribution executed");
+      return !!res.data;
+    } catch (e: unknown) {
+      const message = (e as { response?: { data?: { message?: string } } })?.response?.data?.message || (e as { message?: string })?.message || "Token distribution failed";
+      toast.error(message);
+      return false;
+    }
+  };
+
+  const estimateTokenBulkGas = async (tokenAddress: string, recipients: string[], amounts: string[]) => {
+    try {
+      const res = await apiClient.post('/token/estimate-bulk', { tokenAddress, recipients, amounts });
+      return res.data as { gas: string; costEth: string };
+    } catch {
+      return null;
+    }
+  };
+
+  const getTokenBalance = async (token: string, address?: string) => {
+    try {
+      const url = address ? `/token/balance?token=${token}&address=${address}` : `/token/balance?token=${token}`;
+      const res = await apiClient.get(url);
+      return res.data as { address: string; balance: string };
+    } catch {
+      return null;
+    }
+  };
+
+  const getTokenAllowance = async (token: string, owner: string, spender: string) => {
+    try {
+      const res = await apiClient.get(`/token/allowance?token=${token}&owner=${owner}&spender=${spender}`);
+      return res.data as { allowance: string };
+    } catch {
+      return null;
+    }
+  };
+
   const bulkApprove = async (recipients: string[], status: boolean = true) => {
     try {
       const res = await postWithRetry('/contract/bulk-approve', { recipients, status });
@@ -813,6 +889,10 @@ export function useDataApi() {
     estimateApproveGas,
     estimateDisburseGas,
     estimateBulkGas,
+    bulkTokenDistribute,
+    estimateTokenBulkGas,
+    getTokenBalance,
+    getTokenAllowance,
     getTxStatus,
   };
 }

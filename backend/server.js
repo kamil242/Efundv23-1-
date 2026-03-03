@@ -73,10 +73,24 @@ const GovernmentSchemeSchema = new mongoose.Schema({
 }, { timestamps: true });
 const GovernmentScheme = mongoose.model("GovernmentScheme", GovernmentSchemeSchema);
 
+const DisbursementLogSchema = new mongoose.Schema({
+    type: { type: String, enum: ['eth_single','eth_bulk','token_bulk'], required: true },
+    schemeId: { type: Number },
+    recipients: { type: [String], default: [] },
+    amounts: { type: [String], default: [] },
+    txHash: { type: String },
+    status: { type: String },
+    successCount: { type: Number, default: 0 },
+    failCount: { type: Number, default: 0 },
+    fails: { type: [{ address: String, amount: String, schemeId: Number, reason: String }], default: [] }
+}, { timestamps: true });
+const DisbursementLog = mongoose.model("DisbursementLog", DisbursementLogSchema);
+
 // --- Blockchain Configuration ---
 const RPC_URL = process.env.RPC_URL || "https://eth-sepolia.g.alchemy.com/v2/A0lwY4JVuHJJWvQD9sEyF";
 const PRIVATE_KEY = process.env.PRIVATE_KEY;
 const CONTRACT_ADDRESS = process.env.CONTRACT_ADDRESS || "0x534cd0E1F43A50020B93A0E8141B4444338Fae9e";
+const TOKEN_DISTRIBUTOR_ADDRESS = process.env.TOKEN_DISTRIBUTOR_ADDRESS || null;
 
 const SIMPLE_MODE = String(process.env.SIMPLE_CONTRACT || "").toLowerCase() === "true";
 const ABI_SIMPLE = [
@@ -135,6 +149,7 @@ const ABI = SIMPLE_MODE ? ABI_SIMPLE : ABI_FULL;
 
 let provider, wallet, contract, ethersInitialized = false;
 let web3, contractWeb3;
+let tokenDistributor, tokenDistributorAbi, erc20Abi;
 try {
     provider = new ethers.JsonRpcProvider(RPC_URL);
     let pk = PRIVATE_KEY;
@@ -154,6 +169,14 @@ try {
         const FundDistributionArtifact = require("./build/contracts/FundDistribution.json");
         contractWeb3 = new web3.eth.Contract(FundDistributionArtifact.abi, CONTRACT_ADDRESS);
     } catch {}
+    try {
+        const BulkTokenDistributorArtifact = require("./build/contracts/BulkTokenDistributor.json");
+        tokenDistributorAbi = BulkTokenDistributorArtifact.abi;
+        if (TOKEN_DISTRIBUTOR_ADDRESS) {
+            tokenDistributor = new ethers.Contract(TOKEN_DISTRIBUTOR_ADDRESS, tokenDistributorAbi, wallet);
+        }
+    } catch {}
+    erc20Abi = ["function balanceOf(address) view returns (uint256)", "function decimals() view returns (uint8)"];
 } catch (e) { console.error("Ethers init failed", e); }
 
 // --- Admin Configuration ---
@@ -940,9 +963,10 @@ app.post('/api/contract/disburse', authenticateToken, authorizeAdmin, async (req
     try {
         if (!ethersInitialized) return res.status(503).json({ message: "Blockchain not configured on server" });
         if (!/^0x[a-fA-F0-9]{40}$/.test(String(address))) return res.status(400).json({ message: "Invalid address" });
+        try { contract.getFunction("disburseFunds"); } catch { return res.status(405).json({ message: "Not supported by current contract" }); }
         const owner = await contract.owner();
         const serverAddr = await wallet.getAddress();
-        if (owner.toLowerCase() !== serverAddr.toLowerCase()) return res.status(403).json({ message: "Only owner can disburse" });
+        if (owner.toLowerCase() !== serverAddr.toLowerCase()) return res.status(403).json({ message: `Only owner can disburse. owner=${owner} server=${serverAddr}` });
         // Ensure approval and eligibility
         try {
             const app = await contract.approved(address);
@@ -968,6 +992,18 @@ app.post('/api/contract/disburse', authenticateToken, authorizeAdmin, async (req
         const tx = await contract.disburseFunds(address, amtWei);
         const rc = await tx.wait();
         broadcast("tx.status", { hash: tx.hash, status: rc.status });
+        try {
+            await new DisbursementLog({
+                type: 'eth_single',
+                schemeId: Number(schemeId || 0),
+                recipients: [address],
+                amounts: [String(amount || ethers.formatEther(amtWei))],
+                txHash: tx.hash,
+                status: rc.status === 1 ? 'success' : 'failed',
+                successCount: rc.status === 1 ? 1 : 0,
+                failCount: rc.status === 1 ? 0 : 1
+            }).save();
+        } catch {}
         res.json({ hash: tx.hash, status: rc.status });
     } catch (e) { res.status(500).json({ message: e.message }); }
 });
@@ -975,10 +1011,10 @@ app.post('/api/contract/disburse', authenticateToken, authorizeAdmin, async (req
 app.post('/api/contract/bulk-disburse', authenticateToken, authorizeAdmin, async (req, res) => {
     try {
         if (!ethersInitialized) return res.status(503).json({ message: "Blockchain not configured on server" });
-        const { recipients, amounts, schemeId, strict } = req.body || {};
+        const { recipients, amounts, schemeId, strict, autoApprove, autoEligibility } = req.body || {};
         if (!Array.isArray(recipients) || !Array.isArray(amounts)) return res.status(400).json({ message: "Invalid payload" });
         if (recipients.length === 0 || recipients.length !== amounts.length) return res.status(400).json({ message: "Array length mismatch" });
-        if (recipients.length > 50) return res.status(400).json({ message: "Too many beneficiaries (max 50)" });
+        if (recipients.length > 250) return res.status(400).json({ message: "Too many beneficiaries (max 250)" });
         for (const a of recipients) {
             if (!/^0x[a-fA-F0-9]{40}$/.test(String(a))) return res.status(400).json({ message: "Invalid address in list" });
         }
@@ -990,24 +1026,80 @@ app.post('/api/contract/bulk-disburse', authenticateToken, authorizeAdmin, async
         }
         const owner = await contract.owner();
         const serverAddr = await wallet.getAddress();
-        if (owner.toLowerCase() !== serverAddr.toLowerCase()) return res.status(403).json({ message: "Only owner can disburse" });
+        if (owner.toLowerCase() !== serverAddr.toLowerCase()) return res.status(403).json({ message: `Only owner can disburse. owner=${owner} server=${serverAddr}` });
+        if (autoEligibility === true) {
+            const txE = await contract.bulkSetEligibility(recipients, true);
+            await txE.wait();
+        }
+        if (autoApprove === true) {
+            const txA = await contract.bulkSetApproved(recipients, true);
+            await txA.wait();
+        }
         const id = BigInt(Number(schemeId || 0));
         if (strict) {
             const total = parsed.reduce((acc, v) => acc + v, 0n);
             const bal = await contract.getContractBalance();
             if (bal < total) return res.status(400).json({ message: "Insufficient balance for strict bulk" });
         }
-        try {
-            const fn = contract.getFunction("bulkDistribute");
-            await fn.staticCall(id, recipients, parsed);
-        } catch (preErr) {
+        let fn;
+        try { fn = contract.getFunction("bulkDistribute"); } catch { return res.status(405).json({ message: "Not supported by current contract" }); }
+        try { await fn.staticCall(id, recipients, parsed); } catch (preErr) {
             const msg = (preErr && preErr.message) || "Bulk preflight failed";
+            try {
+                await new DisbursementLog({
+                    type: 'eth_bulk',
+                    schemeId: Number(schemeId || 0),
+                    recipients,
+                    amounts: amounts.map(String),
+                    status: 'preflight_failed',
+                    failCount: recipients.length
+                }).save();
+            } catch {}
             return res.status(400).json({ message: msg });
         }
         const tx = await contract.bulkDistribute(id, recipients, parsed);
         const rc = await tx.wait();
         broadcast("tx.status", { hash: tx.hash, status: rc.status });
-        res.json({ hash: tx.hash, status: rc.status });
+        let failEvents = [];
+        try {
+            let iface;
+            try {
+                const FundDistributionArtifact = require("./build/contracts/FundDistribution.json");
+                iface = new ethers.Interface(FundDistributionArtifact.abi);
+            } catch {
+                iface = new ethers.Interface(ABI);
+            }
+            const receipt = await provider.getTransactionReceipt(tx.hash);
+            const logs = receipt.logs || [];
+            for (const log of logs) {
+                try {
+                    const parsedLog = iface.parseLog({ topics: log.topics, data: log.data });
+                    if (parsedLog?.name === 'TransferFailed') {
+                        const addr = parsedLog.args[0];
+                        const amtStr = ethers.formatEther(parsedLog.args[1]);
+                        const sch = Number(parsedLog.args[2]);
+                        failEvents.push({ address: addr, amount: amtStr, schemeId: sch, reason: "" });
+                    }
+                } catch {}
+            }
+        } catch {}
+        const failCount = failEvents.length;
+        const successCount = recipients.length - failCount;
+        broadcast("bulk.result", { hash: tx.hash, successCount, failCount });
+        try {
+            await new DisbursementLog({
+                type: 'eth_bulk',
+                schemeId: Number(schemeId || 0),
+                recipients,
+                amounts: amounts.map(String),
+                txHash: tx.hash,
+                status: rc.status === 1 ? 'success' : 'failed',
+                successCount,
+                failCount,
+                fails: failEvents
+            }).save();
+        } catch {}
+        res.json({ hash: tx.hash, status: rc.status, successCount, failCount });
     } catch (e) { res.status(500).json({ message: e.message }); }
 });
 
@@ -1015,7 +1107,7 @@ app.post('/api/contract/bulk-approve', authenticateToken, authorizeAdmin, async 
     try {
         if (!ethersInitialized) return res.status(503).json({ message: "Blockchain not configured on server" });
         const { recipients, status } = req.body || {};
-        if (!Array.isArray(recipients) || recipients.length === 0 || recipients.length > 50) return res.status(400).json({ message: "Invalid recipients list" });
+        if (!Array.isArray(recipients) || recipients.length === 0 || recipients.length > 250) return res.status(400).json({ message: "Invalid recipients list" });
         for (const a of recipients) {
             if (!/^0x[a-fA-F0-9]{40}$/.test(String(a))) return res.status(400).json({ message: "Invalid address in list" });
         }
@@ -1033,7 +1125,7 @@ app.post('/api/contract/bulk-eligibility', authenticateToken, authorizeAdmin, as
     try {
         if (!ethersInitialized) return res.status(503).json({ message: "Blockchain not configured on server" });
         const { recipients, status } = req.body || {};
-        if (!Array.isArray(recipients) || recipients.length === 0 || recipients.length > 50) return res.status(400).json({ message: "Invalid recipients list" });
+        if (!Array.isArray(recipients) || recipients.length === 0 || recipients.length > 250) return res.status(400).json({ message: "Invalid recipients list" });
         for (const a of recipients) {
             if (!/^0x[a-fA-F0-9]{40}$/.test(String(a))) return res.status(400).json({ message: "Invalid address in list" });
         }
@@ -1078,6 +1170,101 @@ app.post('/api/contract/bulk-approve-disburse', authenticateToken, authorizeAdmi
     } catch (e) { res.status(500).json({ message: e.message }); }
 });
 
+app.post('/api/token/bulk-distribute', authenticateToken, authorizeAdmin, async (req, res) => {
+    try {
+        if (!ethersInitialized || !tokenDistributor) return res.status(503).json({ message: "Token distributor not configured on server" });
+        const { tokenAddress, recipients, amounts } = req.body || {};
+        if (!/^0x[a-fA-F0-9]{40}$/.test(String(tokenAddress))) return res.status(400).json({ message: "Invalid token address" });
+        if (!Array.isArray(recipients) || !Array.isArray(amounts)) return res.status(400).json({ message: "Invalid payload" });
+        if (recipients.length === 0 || recipients.length !== amounts.length || recipients.length > 250) return res.status(400).json({ message: "Array length mismatch or too many recipients" });
+        for (const a of recipients) { if (!/^0x[a-fA-F0-9]{40}$/.test(String(a))) return res.status(400).json({ message: "Invalid address in list" }); }
+        const parsed = [];
+        for (const amt of amounts) {
+            const n = Number(String(amt));
+            if (!Number.isFinite(n) || n <= 0) return res.status(400).json({ message: "Invalid amount in list" });
+            parsed.push(ethers.parseUnits(String(amt)));
+        }
+        const owner = await tokenDistributor.owner();
+        const serverAddr = await wallet.getAddress();
+        if (owner.toLowerCase() !== serverAddr.toLowerCase()) return res.status(403).json({ message: "Only owner can distribute tokens" });
+        const erc20 = new ethers.Contract(tokenAddress, erc20Abi, provider);
+        const bal = await erc20.balanceOf(tokenDistributor.target);
+        const total = parsed.reduce((acc, v) => acc + v, 0n);
+        if (bal < total) return res.status(400).json({ message: "Insufficient token balance in distributor" });
+        const tx = await tokenDistributor.bulkDistributeToken(tokenAddress, recipients, parsed);
+        const rc = await tx.wait();
+        broadcast("tx.status", { hash: tx.hash, status: rc.status });
+        try {
+            await new DisbursementLog({
+                type: 'token_bulk',
+                recipients,
+                amounts: amounts.map(String),
+                txHash: tx.hash,
+                status: rc.status === 1 ? 'success' : 'failed'
+            }).save();
+        } catch {}
+        res.json({ hash: tx.hash, status: rc.status });
+    } catch (e) { res.status(500).json({ message: e.message }); }
+});
+
+app.post('/api/token/estimate-bulk', authenticateToken, authorizeAdmin, async (req, res) => {
+    try {
+        if (!ethersInitialized || !tokenDistributor) return res.status(503).json({ message: "Token distributor not configured on server" });
+        const { tokenAddress, recipients, amounts } = req.body || {};
+        if (!/^0x[a-fA-F0-9]{40}$/.test(String(tokenAddress))) return res.status(400).json({ message: "Invalid token address" });
+        if (!Array.isArray(recipients) || !Array.isArray(amounts)) return res.status(400).json({ message: "Invalid payload" });
+        if (recipients.length === 0 || recipients.length !== amounts.length || recipients.length > 100) return res.status(400).json({ message: "Array length mismatch or too many recipients" });
+        const parsed = amounts.map((amt) => ethers.parseUnits(String(amt)));
+        const gas = await tokenDistributor.estimateGas.bulkDistributeToken(tokenAddress, recipients, parsed);
+        const fee = await estimateCost(gas);
+        res.json(fee);
+    } catch (e) { res.status(500).json({ message: e.message }); }
+});
+
+app.get('/api/token/balance', async (req, res) => {
+    try {
+        if (!ethersInitialized) return res.status(503).json({ message: "Blockchain not configured on server" });
+        const tokenAddress = String(req.query.token || "");
+        const addr = String(req.query.address || (tokenDistributor?.target || ""));
+        if (!/^0x[a-fA-F0-9]{40}$/.test(String(tokenAddress))) return res.status(400).json({ message: "Invalid token address" });
+        if (!/^0x[a-fA-F0-9]{40}$/.test(String(addr))) return res.status(400).json({ message: "Invalid holder address" });
+        const erc20 = new ethers.Contract(tokenAddress, erc20Abi, provider);
+        const bal = await erc20.balanceOf(addr);
+        res.json({ address: addr, balance: bal.toString() });
+    } catch (e) { res.status(500).json({ message: e.message }); }
+});
+
+app.get('/api/token/allowance', async (req, res) => {
+    try {
+        if (!ethersInitialized) return res.status(503).json({ message: "Blockchain not configured on server" });
+        const tokenAddress = String(req.query.token || "");
+        const owner = String(req.query.owner || "");
+        const spender = String(req.query.spender || "");
+        if (!/^0x[a-fA-F0-9]{40}$/.test(tokenAddress)) return res.status(400).json({ message: "Invalid token address" });
+        if (!/^0x[a-fA-F0-9]{40}$/.test(owner)) return res.status(400).json({ message: "Invalid owner address" });
+        if (!/^0x[a-fA-F0-9]{40}$/.test(spender)) return res.status(400).json({ message: "Invalid spender address" });
+        const erc20 = new ethers.Contract(tokenAddress, ["function allowance(address,address) view returns (uint256)"], provider);
+        const amount = await erc20.allowance(owner, spender);
+        res.json({ owner, spender, allowance: amount.toString() });
+    } catch (e) { res.status(500).json({ message: e.message }); }
+});
+
+app.get('/api/token/distributions', async (req, res) => {
+    try {
+        if (!ethersInitialized || !tokenDistributor) return res.json([]);
+        const filter = tokenDistributor.filters.TokenDisbursed();
+        const events = await tokenDistributor.queryFilter(filter, -1000);
+        const blocks = await Promise.all(events.map(e => provider.getBlock(e.blockNumber)));
+        const list = events.map((e, idx) => ({
+            token: e.args[0],
+            beneficiaryAddress: e.args[1],
+            amount: e.args[2].toString(),
+            timestamp: Number(blocks[idx]?.timestamp || 0),
+            hash: e.transactionHash
+        }));
+        res.json(list);
+    } catch (e) { res.json([]); }
+});
 app.get('/api/tx/:hash', async (req, res) => {
     try {
         if (!ethersInitialized) return res.status(503).json({ message: "Blockchain not configured on server" });
@@ -1086,6 +1273,13 @@ app.get('/api/tx/:hash', async (req, res) => {
         const latest = await provider.getBlockNumber();
         const confirmations = Number(latest - receipt.blockNumber);
         res.json({ status: receipt.status === 1 ? 'success' : 'failed', blockNumber: Number(receipt.blockNumber), confirmations });
+    } catch (e) { res.status(500).json({ message: e.message }); }
+});
+
+app.get('/api/admin/disbursement-logs', authenticateToken, authorizeAdmin, async (req, res) => {
+    try {
+        const items = await DisbursementLog.find().sort({ createdAt: -1 }).limit(200).lean();
+        res.json(items);
     } catch (e) { res.status(500).json({ message: e.message }); }
 });
 
@@ -1213,13 +1407,15 @@ app.post('/api/contract/estimate-bulk', authenticateToken, authorizeAdmin, async
         const { recipients, amounts, schemeId } = req.body || {};
         if (!Array.isArray(recipients) || !Array.isArray(amounts)) return res.status(400).json({ message: "Invalid payload" });
         if (recipients.length === 0 || recipients.length !== amounts.length) return res.status(400).json({ message: "Array length mismatch" });
-        if (recipients.length > 50) return res.status(400).json({ message: "Too many beneficiaries (max 50)" });
+        if (recipients.length > 250) return res.status(400).json({ message: "Too many beneficiaries (max 250)" });
         for (const a of recipients) {
             if (!/^0x[a-fA-F0-9]{40}$/.test(String(a))) return res.status(400).json({ message: "Invalid address in list" });
         }
         const parsed = amounts.map((amt) => ethers.parseEther(String(amt)));
         const id = BigInt(Number(schemeId || 0));
-        const gas = await contract.estimateGas.bulkDistribute(id, recipients, parsed);
+        let gas;
+        try { contract.getFunction("bulkDistribute"); } catch { return res.status(405).json({ message: "Not supported by current contract" }); }
+        gas = await contract.estimateGas.bulkDistribute(id, recipients, parsed);
         const fee = await estimateCost(gas);
         res.json(fee);
     } catch (e) { res.status(500).json({ message: e.message }); }
@@ -1457,6 +1653,16 @@ if (process.env.NODE_ENV !== 'test') {
             safeOn('EligibilityUpdated', (beneficiary, ok) => {
                 broadcast("eligibility.updated", { beneficiary, eligible: !!ok });
             });
+            try {
+                if (tokenDistributor) {
+                    tokenDistributor.on("TokenDisbursed", (token, beneficiary, amount) => {
+                        broadcast("token.disbursed", { token, beneficiary, amount: amount.toString() });
+                    });
+                    tokenDistributor.on("TokenTransferFailed", (token, beneficiary, amount) => {
+                        broadcast("token.failed", { token, beneficiary, amount: amount.toString() });
+                    });
+                }
+            } catch {}
         }
     } catch {}
 }
